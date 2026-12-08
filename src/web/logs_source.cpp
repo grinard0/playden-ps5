@@ -505,9 +505,10 @@ LogsIndex LogsSource::Index() const {
         else if (profile.find("profile=playden-gog-") != std::string_view::npos) game.store = "gog";
         else if (profile.find("profile=playden-local-") != std::string_view::npos) game.store = "local";
         else if (profile.find("profile=playden-epic-") != std::string_view::npos) game.store = "epic";
+        else if (profile.find("profile=playden-ea-") != std::string_view::npos) game.store = "ea";
       }
       if (header) {
-        constexpr std::string_view kSteam = "steam-", kGog = "gog-", kLocal = "local-", kEpic = "epic-";
+        constexpr std::string_view kSteam = "steam-", kGog = "gog-", kLocal = "local-", kEpic = "epic-", kEa = "ea-";
         const std::string_view install = header->install;
         // The header names the game: a Steam app ID only for a whole steam-<digits> install ID, never the body's.
         game.app = 0;
@@ -523,6 +524,8 @@ LogsIndex LogsSource::Index() const {
           game.store = "local";
         } else if (install.substr(0, kEpic.size()) == kEpic) {
           game.store = "epic";
+        } else if (install.substr(0, kEa.size()) == kEa) {
+          game.store = "ea";
         }
         game.name = header->name;
       }
