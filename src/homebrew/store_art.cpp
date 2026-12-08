@@ -30,7 +30,10 @@ std::string CoverUrl(const Game& game) {
   if (game.id.store == Store::kEpic)
     return game.id.valid() ? epic::MakeEpicArtUrl(game.artwork_source, epic::EpicArtKind::kCover) : std::string();
   if (game.id.store == Store::kEa)
-    return game.id.valid() ? ea::MakeEaArtUrl(game.artwork_source, ea::EaArtKind::kCover) : std::string();
+    // The library keeps the address to fetch (MakeEaArtUrl, with the picture's size); an older one, the bare address.
+    return !game.id.valid()                   ? std::string()
+           : ea::IsEaArtUrl(game.artwork_source) ? game.artwork_source
+                                              : ea::MakeEaArtUrl(game.artwork_source, ea::EaArtKind::kCover);
   return CoverUrl(game.id);
 }
 std::string HeroUrl(const Game& game) {
@@ -39,7 +42,10 @@ std::string HeroUrl(const Game& game) {
   if (game.id.store == Store::kEpic)
     return game.id.valid() ? epic::MakeEpicArtUrl(game.hero_source, epic::EpicArtKind::kHero) : std::string();
   if (game.id.store == Store::kEa)
-    return game.id.valid() ? ea::MakeEaArtUrl(game.hero_source, ea::EaArtKind::kHero) : std::string();
+    // The library keeps the address to fetch (MakeEaArtUrl, with the picture's size); an older one, the bare address.
+    return !game.id.valid()                   ? std::string()
+           : ea::IsEaArtUrl(game.hero_source) ? game.hero_source
+                                              : ea::MakeEaArtUrl(game.hero_source, ea::EaArtKind::kHero);
   return HeroUrl(game.id);
 }
 std::string LogoUrl(const Game& game) { return LogoUrl(game.id); }

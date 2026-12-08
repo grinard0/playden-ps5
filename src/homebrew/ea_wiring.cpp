@@ -128,12 +128,15 @@ steam::StoreDetailsService::Resolve EaServices::StoreDetailsResolver() {
                            (call.status != ea::ApiStatus::kOk ? ea::ApiStatusName(call.status)
                             : found                           ? "ok"
                                                               : "not_found") +
-                           (found ? " genres=" + std::to_string(parsed.games[0].genres.size()) : std::string()));
+                           (found ? " genres=" + std::to_string(parsed.games[0].genres.size()) +
+                                        " size=" + (parsed.games[0].storage_bytes ? "1" : "0")
+                                  : std::string()));
     if (!found) return {std::nullopt, call.status != ea::ApiStatus::kOk};
     steam::StoreDetails details;
     details.id = id;
     details.description = parsed.games[0].description;
     details.genres = parsed.games[0].genres;
+    details.size_estimate_bytes = parsed.games[0].storage_bytes;
     return {std::move(details), false};
   };
 }
