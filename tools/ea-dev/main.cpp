@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// playden-ea-dev: EA app store host probe using Playden's own C++ client. Not shipped.
+//
+// The sign-in is the EA publisher account's (runtime/publisher_account.h): the same exchange, file and refresh as
+// Settings › Accounts › Publishers › EA, with the EA publisher pack's stage.json (--pack, the unpacked archive).
+//
+//   playden-ea-dev --pack <dir> --data <folder> sign-in      prints EA's sign-in steps, reads what EA shows on stdin,
+//                                                            trades it for tokens and saves the account (0600)
+//   playden-ea-dev --pack <dir> --data <folder> refresh      renews the saved sign-in with the pack's recipe
+//   playden-ea-dev --pack <dir> --data <folder> owned        the account's PC games, with each one's catalog
+//                                                            definition (content ID, folder, program, version)
+//   playden-ea-dev --pack <dir> --data <folder> builds <offer_id>
+//   playden-ea-dev --pack <dir> --data <folder> zip <offer_id> [build_id]
+//                                                            reads the build's ZIP directory (range requests): files,
+//                                                            sizes, methods, and the installer data's content IDs
+//   playden-ea-dev --pack <dir> --data <folder> entry <offer_id> <path> [build_id]
+//                                                            downloads one file of the build and checks its CRC-32
+//   playden-ea-dev --pack <dir> --data <folder> sign-out
+//
+// Output never prints tokens, account IDs or download addresses.
+
+#include "ea/api.h"
+#include "ea/zip.h"
+#include "homebrew/publisher_refresh_fetch.hpp"
+#include "runtime/publisher_account.h"
+#include "runtime/publisher_manifest.h"
+#include "steam/secret.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <string>
+#include <vector>
+
+#ifndef PLAYDEN_EA_DEV_CA_BUNDLE
+#define PLAYDEN_EA_DEV_CA_BUNDLE ""
+#endif
+
+namespace {
+using namespace playden;
+
+constexpr runtime::Publisher kEA = runtime::Publisher::kEA;
+constexpr std::uint64_t kRangeBytes = 8ull * 1024 * 1024;
+
+int Usage() {
+  std::fputs(
+      "usage: playden-ea-dev [--ca <file>] --pack <dir> --data <folder> <command> [arguments]\n"
+      "  sign-in | refresh | owned | sign-out\n"
+      "  builds <offer_id> | zip <offer_id> [build_id] | entry <offer_id> <path> [build_id]\n",
+      stderr);
+  return 2;
+}
+
+std::uint64_t UnixNow() { return static_cast<std::uint64_t>(std::time(nullptr)); }
+
+struct Context {
+  std::string ca;
+  std::string data;
+  runtime::PublisherStageManifest manifest;
+  ea::Transport transport;
+  std::atomic<bool> cancel{false};
+};
+
+bool AccessToken(const Context& c, std::string* token) {
+  std::string value, reason;
+  if (!runtime::PublisherStageValue(c.data, kEA, c.manifest.account, &value, &reason)) {
+    std::fprintf(stderr, "no EA sign-in: %s (run sign-in)\n", reason.c_str());
+    return false;
+  }
+  *token = value.substr(0, value.find('\n'));
+  steam::ZeroizeSecret(value);
+  return !token->empty();
+}
+
+// One GraphQL call with the saved sign-in; on 401, renews it once and asks again.
+ea::CallResult Call(Context& c, const std::string& body) {
+  std::string token;
+  if (!AccessToken(c, &token)) return {};
+  auto result = ea::CallServiceLayer(c.transport, token, body, c.cancel);
+  steam::ZeroizeSecret(token);
+  if (result.status != ea::ApiStatus::kUnauthorized || !c.manifest.refresh) return result;
+  std::fputs("access token refused: renewing the sign-in\n", stderr);
+  const auto outcome = runtime::RefreshPublisherAccount(c.data, kEA, c.manifest.account, *c.manifest.refresh,
+                                                        homebrew::PublisherRefreshFetch(c.ca), UnixNow());
+  if (outcome.result != runtime::PublisherRefreshResult::kRefreshed) {
+    std::fprintf(stderr, "refresh: %s (%s)\n", runtime::PublisherRefreshResultName(outcome.result),
+                 outcome.reason.c_str());
+    return result;
+  }
+  if (!AccessToken(c, &token)) return {};
+  result = ea::CallServiceLayer(c.transport, token, body, c.cancel);
+  steam::ZeroizeSecret(token);
+  return result;
+}
+
+bool Report(const char* step, const ea::CallResult& call, ea::ApiStatus parsed) {
+  if (call.status != ea::ApiStatus::kOk) {
+    std::fprintf(stderr, "%s: %s (HTTP %ld)\n", step, ea::ApiStatusName(call.status), call.http_status);
+    if (!call.body.empty() && call.body.size() < 4096) std::fprintf(stderr, "%s\n", call.body.c_str());
+    return false;
+  }
+  if (parsed != ea::ApiStatus::kOk) {
+    std::fprintf(stderr, "%s: answer %s\n", step, ea::ApiStatusName(parsed));
+    // GraphQL errors name the field EA refused; a malformed answer may hold the account's data, so it isn't printed.
+    if (parsed == ea::ApiStatus::kGraphql && call.body.size() < 4096) std::fprintf(stderr, "%s\n", call.body.c_str());
+    return false;
+  }
+  return true;
+}
+
+int SignIn(Context& c) {
+  if (!c.manifest.signin_exchange) {
+    std::fputs("the pack has no EA sign-in exchange\n", stderr);
+    return 1;
+  }
+  std::fputs(
+      "1. Sign in to EA in a browser: https://myaccount.ea.com/\n"
+      "2. In the same browser, open:\n"
+      "   https://accounts.ea.com/connect/auth?client_id=ORIGIN_JS_SDK&response_type=token&redirect_uri=nucleus:rest"
+      "&prompt=none\n"
+      "3. Paste the whole page it shows (it starts with {\"access_token\"), then press Ctrl-D:\n",
+      stderr);
+  std::string paste((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+  std::string blob = paste;
+  if (runtime::PublisherSignInNeedsExchange(paste, c.manifest)) {
+    auto exchange = runtime::ExchangePublisherSignIn(paste, *c.manifest.signin_exchange, c.manifest.account,
+                                                     homebrew::PublisherRefreshFetch(c.ca));
+    steam::ZeroizeSecret(paste);
+    steam::ZeroizeSecret(blob);
+    std::fprintf(stderr, "exchange: %s\n", exchange.log.c_str());
+    if (!exchange.ok) {
+      std::fprintf(stderr, "%s\n", exchange.message.c_str());
+      return 1;
+    }
+    blob = std::move(exchange.blob);
+  }
+  std::filesystem::create_directories(c.data);
+  std::string display, reason;
+  const bool ok = runtime::AcceptPublisherCredential(c.data, kEA, blob, c.manifest.account, UnixNow(), &display,
+                                                     &reason);
+  steam::ZeroizeSecret(blob);
+  steam::ZeroizeSecret(paste);
+  if (!ok) {
+    std::fprintf(stderr, "sign-in refused: %s\n", reason.c_str());
+    return 1;
+  }
+  std::printf("signed in%s\n", display.empty() ? "" : " (account name saved)");
+  return 0;
+}
+
+int Refresh(Context& c) {
+  if (!c.manifest.refresh) return std::fputs("the pack has no refresh recipe\n", stderr), 1;
+  const auto outcome = runtime::RefreshPublisherAccount(c.data, kEA, c.manifest.account, *c.manifest.refresh,
+                                                        homebrew::PublisherRefreshFetch(c.ca), UnixNow());
+  std::printf("refresh: %s HTTP %ld %s\n", runtime::PublisherRefreshResultName(outcome.result), outcome.status,
+              outcome.reason.c_str());
+  return outcome.result == runtime::PublisherRefreshResult::kRefreshed ? 0 : 1;
+}
+
+int Owned(Context& c) {
+  std::vector<ea::OwnedProduct> owned;
+  std::string next;
+  for (int page = 0; page < 50; ++page) {
+    const auto call = Call(c, ea::OwnedGamesBody(next));
+    const auto parsed = ea::ParseOwnedGames(call.body);
+    if (!Report("owned games", call, parsed.status)) return 1;
+    owned.insert(owned.end(), parsed.items.begin(), parsed.items.end());
+    if (parsed.next.empty() || parsed.items.empty()) break;
+    next = parsed.next;
+  }
+  std::map<std::string, ea::LegacyOffer> offers;
+  for (std::size_t at = 0; at < owned.size(); at += ea::kMaxOffersPerCall) {
+    std::vector<std::string> ids;
+    for (std::size_t i = at; i < std::min(owned.size(), at + ea::kMaxOffersPerCall); ++i)
+      ids.push_back(owned[i].offer_id);
+    const auto call = Call(c, ea::LegacyOffersBody(ids));
+    const auto parsed = ea::ParseLegacyOffers(call.body);
+    if (!Report("catalog definitions", call, parsed.status)) return 1;
+    for (auto& offer : parsed.offers) offers[offer.offer_id] = std::move(offer);
+  }
+  std::printf("%zu games\n", owned.size());
+  for (const auto& product : owned) {
+    std::printf("%s  %s  [%s%s]\n", product.offer_id.c_str(), product.name.c_str(), product.status.c_str(),
+                product.downloadable ? "" : ", not downloadable");
+    const auto found = offers.find(product.offer_id);
+    if (found == offers.end()) {
+      std::puts("    no catalog definition");
+      continue;
+    }
+    const auto& offer = found->second;
+    std::printf("    content %s  folder %s  program %s  platform %s  package %s  arch %s\n", offer.content_id.c_str(),
+                offer.installation_directory.c_str(), ea::InstallRelativePath(offer.execute_path_override).c_str(),
+                offer.software_platform.c_str(), offer.download_package_type.c_str(),
+                offer.processor_architecture.c_str());
+    for (const auto& build : offer.downloads)
+      std::printf("    download %s version %s game %s\n", build.download_type.c_str(), build.version.c_str(),
+                  build.game_version.c_str());
+  }
+  return 0;
+}
+
+int Builds(Context& c, const std::string& offer_id) {
+  const auto call = Call(c, ea::AvailableBuildsBody(offer_id));
+  const auto parsed = ea::ParseAvailableBuilds(call.body);
+  if (!Report("builds", call, parsed.status)) return 1;
+  for (const auto& build : parsed.builds)
+    std::printf("%s  %s  game %s  live %s\n", build.build_id.c_str(), build.download_type.c_str(),
+                build.game_version.c_str(), build.live_date.c_str());
+  return 0;
+}
+
+bool DownloadUrl(Context& c, const std::string& offer_id, const std::string& build_id, std::string* url) {
+  const auto call = Call(c, ea::DownloadUrlBody(offer_id, build_id));
+  auto parsed = ea::ParseDownloadUrl(call.body);
+  if (!Report("download address", call, parsed.status)) return false;
+  *url = std::move(parsed.url);
+  return true;
+}
+
+// GET bytes [offset, offset + size) of the build; reads the file's size from Content-Range.
+bool Range(Context& c, const std::string& url, std::uint64_t offset, std::uint64_t size, std::string* out,
+           std::uint64_t* file_size) {
+  steam::HttpRequest request;
+  request.url = url;
+  request.headers.emplace_back("Range", "bytes=" + std::to_string(offset) + "-" + std::to_string(offset + size - 1));
+  request.timeout_ms = 120'000;
+  request.connect_timeout_ms = 15'000;
+  request.max_response_bytes = static_cast<std::size_t>(size) + 1024;
+  const auto response = c.transport(request, c.cancel);
+  if (!response.ok() || response.status_code != 206) {
+    std::fprintf(stderr, "range request: %s HTTP %ld\n", steam::HttpFailureName(response).c_str(),
+                 response.status_code);
+    return false;
+  }
+  if (file_size) {
+    *file_size = 0;
+    for (const auto& [name, value] : response.headers) {
+      std::string lower = name;
+      std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return std::tolower(ch); });
+      const auto slash = value.rfind('/');
+      if (lower == "content-range" && slash != std::string::npos)
+        *file_size = std::strtoull(value.c_str() + slash + 1, nullptr, 10);
+    }
+  }
+  if (response.body.size() != size) {
+    std::fprintf(stderr, "range request: %zu bytes for %" PRIu64 "\n", response.body.size(), size);
+    return false;
+  }
+  out->assign(response.body.begin(), response.body.end());
+  return true;
+}
+
+bool ReadDirectory(Context& c, const std::string& url, ea::ZipDirectoryLocation* location,
+                   std::vector<ea::ZipEntry>* entries, std::uint64_t* file_size) {
+  std::string probe;
+  if (!Range(c, url, 0, 1, &probe, file_size) || *file_size == 0) {
+    std::fputs("no file size from the CDN\n", stderr);
+    return false;
+  }
+  const std::uint64_t tail_size = std::min<std::uint64_t>(*file_size, ea::kZipTailBytes);
+  std::string tail, directory, reason;
+  if (!Range(c, url, *file_size - tail_size, tail_size, &tail, nullptr)) return false;
+  if (!ea::LocateZipDirectory(tail, *file_size, location, &reason)) {
+    std::fprintf(stderr, "zip: %s\n", reason.c_str());
+    return false;
+  }
+  if (!Range(c, url, location->offset, location->size, &directory, nullptr)) return false;
+  if (!ea::ParseZipDirectory(directory, *location, entries, &reason)) {
+    std::fprintf(stderr, "zip: %s\n", reason.c_str());
+    return false;
+  }
+  return true;
+}
+
+// Reads one entry through ZipEntryReader; `content` (optional) receives what it inflates.
+bool ReadEntry(Context& c, const std::string& url, const ea::ZipEntry& entry, std::uint64_t limit,
+               std::string* content) {
+  std::string header, reason;
+  if (!Range(c, url, entry.local_header_offset, ea::kZipLocalHeaderBytes, &header, nullptr)) return false;
+  std::uint64_t data = 0;
+  if (!ea::ZipEntryDataOffset(header, entry, limit, &data, &reason)) {
+    std::fprintf(stderr, "zip: %s\n", reason.c_str());
+    return false;
+  }
+  ea::ZipEntryReader reader(entry);
+  const auto sink = [&](const std::uint8_t* bytes, std::size_t size) {
+    if (content) content->append(reinterpret_cast<const char*>(bytes), size);
+    return true;
+  };
+  for (std::uint64_t at = 0; at < entry.compressed_size; at += kRangeBytes) {
+    const std::uint64_t size = std::min(kRangeBytes, entry.compressed_size - at);
+    std::string piece;
+    if (!Range(c, url, data + at, size, &piece, nullptr)) return false;
+    const auto status = reader.Feed(reinterpret_cast<const std::uint8_t*>(piece.data()), piece.size(), sink);
+    if (status != ea::ZipEntryReader::Status::kOk) {
+      std::fprintf(stderr, "entry: %s\n", ea::ZipEntryStatusName(status));
+      return false;
+    }
+  }
+  const auto status = reader.Finish();
+  if (status != ea::ZipEntryReader::Status::kOk) {
+    std::fprintf(stderr, "entry: %s\n", ea::ZipEntryStatusName(status));
+    return false;
+  }
+  return true;
+}
+
+const ea::ZipEntry* FindEntry(const std::vector<ea::ZipEntry>& entries, std::string_view path) {
+  for (const auto& entry : entries) {
+    if (entry.path.size() != path.size()) continue;
+    bool same = true;
+    for (std::size_t i = 0; i < path.size() && same; ++i)
+      same = std::tolower(static_cast<unsigned char>(entry.path[i])) ==
+             std::tolower(static_cast<unsigned char>(path[i]));
+    if (same) return &entry;
+  }
+  return nullptr;
+}
+
+int Zip(Context& c, const std::string& offer_id, const std::string& build_id) {
+  std::string url;
+  if (!DownloadUrl(c, offer_id, build_id, &url)) return 1;
+  ea::ZipDirectoryLocation location;
+  std::vector<ea::ZipEntry> entries;
+  std::uint64_t file_size = 0;
+  const bool read = ReadDirectory(c, url, &location, &entries, &file_size);
+  if (!read) return steam::ZeroizeSecret(url), 1;
+  std::uint64_t files = 0, folders = 0, stored = 0, size = 0, compressed = 0;
+  std::map<std::string, std::uint64_t> tops;
+  for (const auto& entry : entries) {
+    if (entry.directory()) {
+      ++folders;
+      continue;
+    }
+    ++files;
+    if (entry.method == ea::ZipMethod::kStored) ++stored;
+    size += entry.size;
+    compressed += entry.compressed_size;
+    tops[entry.path.substr(0, entry.path.find('/'))] += entry.size;
+  }
+  std::printf("zip %" PRIu64 " bytes, %s, directory %" PRIu64 " bytes at %" PRIu64 "\n", file_size,
+              location.zip64 ? "zip64" : "zip32", location.size, location.offset);
+  std::printf("%" PRIu64 " files (%" PRIu64 " stored), %" PRIu64 " folders, %" PRIu64 " bytes installed, %" PRIu64
+              " compressed\n",
+              files, stored, folders, size, compressed);
+  for (const auto& [top, bytes] : tops) std::printf("  %-40s %" PRIu64 "\n", top.c_str(), bytes);
+  if (const auto* installer = FindEntry(entries, "__Installer/installerdata.xml")) {
+    std::string xml;
+    if (ReadEntry(c, url, *installer, location.offset, &xml)) {
+      std::printf("installerdata.xml: %zu bytes, CRC ok\n", xml.size());
+      for (std::size_t at = xml.find("<contentID>"); at != std::string::npos; at = xml.find("<contentID>", at + 1)) {
+        const auto end = xml.find("</contentID>", at);
+        if (end != std::string::npos) std::printf("  contentID %s\n", xml.substr(at + 11, end - at - 11).c_str());
+      }
+      for (const char* tag : {"<gameVersion version=\"", "<filePath>"}) {
+        for (std::size_t at = xml.find(tag); at != std::string::npos; at = xml.find(tag, at + 1)) {
+          const auto start = at + std::strlen(tag);
+          const auto end = xml.find_first_of("\"<", start);
+          if (end != std::string::npos) std::printf("  %s%s\n", tag + 1, xml.substr(start, end - start).c_str());
+        }
+      }
+    }
+  } else {
+    std::puts("no __Installer/installerdata.xml");
+  }
+  steam::ZeroizeSecret(url);
+  return 0;
+}
+
+int Entry(Context& c, const std::string& offer_id, const std::string& path, const std::string& build_id) {
+  std::string url;
+  if (!DownloadUrl(c, offer_id, build_id, &url)) return 1;
+  ea::ZipDirectoryLocation location;
+  std::vector<ea::ZipEntry> entries;
+  std::uint64_t file_size = 0;
+  int code = 1;
+  if (ReadDirectory(c, url, &location, &entries, &file_size)) {
+    if (const auto* entry = FindEntry(entries, path)) {
+      if (ReadEntry(c, url, *entry, location.offset, nullptr)) {
+        std::printf("%s: %" PRIu64 " bytes (%" PRIu64 " compressed, %s), CRC-32 %08x ok\n", entry->path.c_str(),
+                    entry->size, entry->compressed_size,
+                    entry->method == ea::ZipMethod::kDeflate ? "deflate" : "stored", entry->crc32);
+        code = 0;
+      }
+    } else {
+      std::fprintf(stderr, "no %s in the build\n", path.c_str());
+    }
+  }
+  steam::ZeroizeSecret(url);
+  return code;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Context c;
+  c.ca = PLAYDEN_EA_DEV_CA_BUNDLE;
+  std::string pack;
+  std::vector<std::string> args;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if ((arg == "--ca" || arg == "--pack" || arg == "--data") && i + 1 < argc) {
+      (arg == "--ca" ? c.ca : arg == "--pack" ? pack : c.data) = argv[++i];
+    } else {
+      args.push_back(arg);
+    }
+  }
+  if (args.empty() || pack.empty() || c.data.empty() || c.data[0] != '/') return Usage();
+  std::string reason;
+  if (!runtime::LoadPublisherStageManifest(pack, &c.manifest, &reason)) {
+    std::fprintf(stderr, "pack: %s\n", reason.c_str());
+    return 1;
+  }
+  c.transport = ea::ClientTransport(c.ca);
+  const auto& command = args[0];
+  if (command == "sign-in") return SignIn(c);
+  if (command == "refresh") return Refresh(c);
+  if (command == "owned") return Owned(c);
+  if (command == "sign-out") {
+    const bool ok = runtime::SignOutPublisherAccount(c.data, kEA, &reason);
+    std::puts(ok ? "signed out" : reason.c_str());
+    return ok ? 0 : 1;
+  }
+  if (command == "builds" && args.size() == 2) return Builds(c, args[1]);
+  if (command == "zip" && (args.size() == 2 || args.size() == 3))
+    return Zip(c, args[1], args.size() == 3 ? args[2] : std::string());
+  if (command == "entry" && (args.size() == 3 || args.size() == 4))
+    return Entry(c, args[1], args[2], args.size() == 4 ? args[3] : std::string());
+  return Usage();
+}
